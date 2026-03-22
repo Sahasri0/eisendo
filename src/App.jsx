@@ -1,4 +1,36 @@
-import { useState } from "react";
+import React, { useState, useEffect } from "react";
+import { useTasks } from "./hooks/useTasks"; 
+import { useAuth } from "./contexts/AuthContext";
+import { useBadges } from "./hooks/useBadges";
+import { supabase } from "./lib/supabase";
+import { LoginScreen, OnboardingScreen, SettingsScreen } from "./screens/AuthScreens";
+
+class ErrorBoundary extends React.Component {
+  constructor(props) { super(props); this.state = { hasError: false }; }
+  static getDerivedStateFromError(error) { return { hasError: true }; }
+  componentDidCatch(error, errorInfo) { console.error(errorInfo); }
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div style={{ height:"100%", display:"flex", flexDirection:"column", alignItems:"center", justifyContent:"center", textAlign:"center", padding:20, background:"#F2EDE8" }}>
+          <span style={{ fontSize:44, marginBottom:16 }}>⚠️</span>
+          <div style={{ fontFamily:"'Lora', serif", fontSize:20, fontWeight:700, color:"#1A1A1A" }}>Oops, something went wrong</div>
+          <div style={{ fontFamily:"'Lora', serif", fontSize:13, color:"#888", marginTop:8 }}>We encountered an unexpected error.</div>
+          <button onClick={() => window.location.reload()} style={{ marginTop:24, padding:"12px 24px", background:"#1A1A1A", color:"#fff", borderRadius:12, border:"none", fontFamily:"'Lora', serif", fontWeight:600, cursor:"pointer" }}>Refresh App</button>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+function SkeletonLoader({ style }) {
+  return (
+    <div style={{ ...style, background:"#E5DDD5", borderRadius:style.borderRadius||12, position:"relative", overflow:"hidden" }}>
+      <div style={{ position:"absolute", inset:0, background:"linear-gradient(90deg, transparent, rgba(255,255,255,0.4), transparent)", animation:"shimmer 1.5s infinite" }}/>
+    </div>
+  );
+}
 
 // ─── Data ─────────────────────────────────────────────────────────────────────
 
@@ -345,8 +377,12 @@ function AddTaskModal({ quadrant, onAdd, onClose }) {
 // ─── HomeScreen ───────────────────────────────────────────────────────────────
 
 function HomeScreen({ tasks, onOpenFolder, onAddTask, onGoProfile }) {
-  const totalDone = Object.values(tasks).flat().filter(t=>t.done).length;
-  const totalAll  = Object.values(tasks).flat().length;
+  const allTasks = Object.values(tasks).flat();
+  const todayStr = new Date().toISOString().split('T')[0];
+  const todayTasks = allTasks.filter(t => t.created_at && t.created_at.startsWith(todayStr));
+  
+  const totalDone = todayTasks.filter(t=>t.done).length;
+  const totalAll  = todayTasks.length;
   const pct       = totalAll > 0 ? Math.round((totalDone/totalAll)*100) : 0;
   const urgent    = tasks.do.filter(t=>!t.done).length;
 
@@ -431,9 +467,12 @@ function FolderScreen({ quadrant, tasks, onToggle, onDelete, onAddTask, onBack }
         backgroundImage:`repeating-linear-gradient(transparent, transparent 30px, ${q.mid}55 31px)`,
         backgroundSize:"100% 31px", backgroundPositionY:"18px" }}>
         {pending.length===0 && done.length===0 ? (
-          <div style={{ textAlign:"center", padding:"44px 20px" }}>
-            <div style={{ fontFamily:F, fontSize:18, fontStyle:"italic", color:q.dark, opacity:0.4 }}>Folder is empty</div>
-            <div style={{ fontFamily:F, fontSize:12, color:"#C0B0A0", marginTop:5 }}>Add your first task below</div>
+          <div style={{ textAlign:"center", padding:"70px 20px", animation:"fadeInUp 0.4s ease-out" }}>
+            <div style={{ fontSize:54, marginBottom:20, filter:"drop-shadow(0 4px 10px rgba(0,0,0,0.1))" }}>
+              {q.id==="do"?"🔥":q.id==="schedule"?"📅":q.id==="delegate"?"🤝":"✨"}
+            </div>
+            <div style={{ fontFamily:F, fontSize:22, fontWeight:700, color:q.dark }}>All caught up!</div>
+            <div style={{ fontFamily:F, fontSize:13, color:q.dark, opacity:0.6, marginTop:8, lineHeight:1.4 }}>No tasks here right now.<br/>Enjoy your peace of mind or add a new one.</div>
           </div>
         ) : (
           <>
@@ -457,36 +496,83 @@ function FolderScreen({ quadrant, tasks, onToggle, onDelete, onAddTask, onBack }
 
 // ─── ProfileScreen ────────────────────────────────────────────────────────────
 
-function ProfileScreen({ tasks, onBack }) {
-  const [vibe, setVibe]         = useState("Focused");
+function ProfileScreen({ tasks, earnedBadges, onSettings, onBack }) {
+  const { user, profile, updateProfile } = useAuth();
+  const [vibe, setVibe]         = useState(profile?.status || "Focused");
   const [showVibes, setVibes]   = useState(false);
-  const totalDone  = Object.values(tasks).flat().filter(t=>t.done).length;
-  const totalAll   = Object.values(tasks).flat().length;
-  const urgentDone = tasks.do.filter(t=>t.done).length;
+  
+  const [name, setName] = useState(profile?.display_name || user?.email || "Alex Rivera");
+  const [tagline, setTagline] = useState(profile?.tagline || "Productivity enthusiast");
+  const [isEditing, setIsEditing] = useState(false);
 
-  const weekData  = [{day:"M",val:3},{day:"T",val:7},{day:"W",val:5},{day:"T",val:9},{day:"F",val:4},{day:"S",val:6},{day:"S",val:Math.max(totalDone,2)}];
-  const maxVal    = Math.max(...weekData.map(d=>d.val));
-  const barColors = ["#E8705A","#E8D06A","#5DBE7A","#9B89EC","#E8705A","#E8D06A","#5DBE7A"];
+  const uploadAvatar = async (e) => {
+    const file = e.target.files?.[0];
+    if (!file || !user) return;
+    const { data, error } = await supabase.storage.from('avatars').upload(`${user.id}_${Date.now()}`, file);
+    if (!error && data) {
+       const url = supabase.storage.from('avatars').getPublicUrl(data.path).data.publicUrl;
+       updateProfile({ avatar_url: url });
+    }
+  };
+
+  const handleSave = () => {
+     updateProfile({ display_name: name, tagline: tagline, status: vibe });
+     setIsEditing(false);
+  };
+  
+  const allTasks = Object.values(tasks).flat();
+  const totalDone  = allTasks.filter(t=>t.done).length;
+  const totalAll   = allTasks.length;
+  const urgentDone = tasks.do?.filter(t=>t.done).length || 0;
+
+  const weekData = Array.from({length: 7}).map((_, i) => {
+    const d = new Date();
+    d.setDate(d.getDate() - (6 - i));
+    const dayStr = d.toLocaleDateString('en-US', { weekday: 'short' })[0]; 
+    const dateStr = d.toISOString().split('T')[0];
+    const qCount = qId => allTasks.filter(t => t.created_at?.startsWith(dateStr) && t.done && t.quadrant === qId).length;
+    const total = allTasks.filter(t => t.created_at?.startsWith(dateStr) && t.done).length;
+    return { day: dayStr, do: qCount('do'), schedule: qCount('schedule'), delegate: qCount('delegate'), eliminate: qCount('eliminate'), total };
+  });
+  const maxVal = Math.max(...weekData.map(d=>d.total), 4);
 
   return (
     <div style={{ height:"100%", overflowY:"auto", background:"#F2EDE8" }}>
       {/* Hero */}
-      <div style={{ background:"#1A1A1A", padding:"16px 20px 26px", position:"relative", overflow:"hidden" }}>
-        <div style={{ position:"absolute", top:-50, right:-50, width:160, height:160, borderRadius:"50%", background:"#9B89EC16" }}/>
-        <div style={{ position:"absolute", bottom:-30, left:-20, width:110, height:110, borderRadius:"50%", background:"#E8D06A16" }}/>
-        <Grain opacity={0.04}/>
+      <div style={{ background:"#1A1A1A", padding:"16px 20px 26px", position:"relative", zIndex:10 }}>
+        <div style={{ position:"absolute", inset:0, overflow:"hidden", pointerEvents:"none" }}>
+          <div style={{ position:"absolute", top:-50, right:-50, width:160, height:160, borderRadius:"50%", background:"#9B89EC16" }}/>
+          <div style={{ position:"absolute", bottom:-30, left:-20, width:110, height:110, borderRadius:"50%", background:"#E8D06A16" }}/>
+          <Grain opacity={0.04}/>
+        </div>
 
-        <button onClick={onBack} style={{ background:"rgba(255,255,255,0.1)", border:"none", borderRadius:9, padding:"5px 11px", cursor:"pointer", marginBottom:18, display:"inline-flex", alignItems:"center", gap:4, fontFamily:F, fontSize:12.5, fontWeight:600, color:"#fff", position:"relative", zIndex:1 }}>
-          <Back s={13} c="#fff"/>Back
-        </button>
+        <div style={{ display:"flex", justifyContent:"space-between", alignItems:"flex-start" }}>
+          <button onClick={onBack} style={{ background:"rgba(255,255,255,0.1)", border:"none", borderRadius:9, padding:"5px 11px", cursor:"pointer", marginBottom:18, display:"inline-flex", alignItems:"center", gap:4, fontFamily:F, fontSize:12.5, fontWeight:600, color:"#fff", position:"relative", zIndex:1 }}>
+            <Back s={13} c="#fff"/>Back
+          </button>
+          <button onClick={onSettings} style={{ background:"rgba(255,255,255,0.1)", border:"none", borderRadius:"50%", width:30, height:30, cursor:"pointer", display:"flex", alignItems:"center", justifyContent:"center", position:"relative", zIndex:1 }}>
+            <span style={{ fontSize:15 }}>⚙️</span>
+          </button>
+        </div>
 
         <div style={{ display:"flex", alignItems:"center", gap:13, position:"relative", zIndex:1 }}>
-          <div style={{ width:58, height:58, borderRadius:"50%", background:"linear-gradient(135deg,#E8705A,#E8D06A)", display:"flex", alignItems:"center", justifyContent:"center", border:"2px solid rgba(255,255,255,0.12)" }}>
-            <User s={24} c="#fff"/>
-          </div>
-          <div>
-            <div style={{ fontFamily:F, fontSize:20, fontWeight:700, color:"#fff" }}>Alex Rivera</div>
-            <div style={{ fontFamily:F, fontSize:11.5, fontStyle:"italic", color:"#ffffff55", marginBottom:7 }}>Productivity enthusiast</div>
+          <label style={{ width:58, height:58, borderRadius:"50%", background:"linear-gradient(135deg,#E8705A,#E8D06A)", display:"flex", alignItems:"center", justifyContent:"center", border:"2px solid rgba(255,255,255,0.12)", overflow:"hidden", position:"relative", cursor:"pointer" }}>
+            {profile?.avatar_url ? <img src={profile.avatar_url} style={{width:"100%", height:"100%", objectFit:"cover"}} alt="avatar" /> : <User s={24} c="#fff"/>}
+            <input type="file" accept="image/*" style={{display:"none"}} onChange={uploadAvatar}/>
+          </label>
+          <div style={{ flex: 1 }}>
+            {isEditing ? (
+              <div style={{ display:"flex", flexDirection:"column", gap:5, marginBottom:7 }}>
+                <input value={name} onChange={e=>setName(e.target.value)} style={{ fontFamily:F, fontSize:16, fontWeight:700, background:"rgba(255,255,255,0.2)", color:"#fff", border:"none", borderRadius:6, padding:"2px 6px", outline:"none" }} />
+                <input value={tagline} onChange={e=>setTagline(e.target.value)} style={{ fontFamily:F, fontSize:11, fontStyle:"italic", color:"#fff", background:"rgba(255,255,255,0.2)", border:"none", borderRadius:6, padding:"2px 6px", outline:"none" }} />
+                <button onClick={handleSave} style={{ alignSelf:"flex-start", background:"#5DBE7A", color:"#fff", border:"none", borderRadius:12, padding:"3px 10px", fontSize:10, fontWeight:700, cursor:"pointer", marginTop:4 }}>Save</button>
+              </div>
+            ) : (
+              <div onClick={() => setIsEditing(true)} style={{ cursor:"pointer" }}>
+                <div style={{ fontFamily:F, fontSize:20, fontWeight:700, color:"#fff" }}>{profile?.display_name || user?.email || "Alex Rivera"}</div>
+                <div style={{ fontFamily:F, fontSize:11.5, fontStyle:"italic", color:"#ffffff55", marginBottom:7 }}>{profile?.tagline || "Productivity enthusiast"}</div>
+              </div>
+            )}
             <div onClick={()=>setVibes(!showVibes)} style={{ display:"inline-flex", alignItems:"center", gap:6, background:"rgba(255,255,255,0.1)", borderRadius:20, padding:"4px 11px", cursor:"pointer", position:"relative" }}>
               <div style={{ width:6, height:6, borderRadius:"50%", background:"#5DBE7A" }}/>
               <span style={{ fontFamily:F, fontSize:12, color:"#fff", fontStyle:"italic" }}>{vibe}</span>
@@ -494,7 +580,7 @@ function ProfileScreen({ tasks, onBack }) {
               {showVibes && (
                 <div onClick={e=>e.stopPropagation()} style={{ position:"absolute", top:"calc(100% + 7px)", left:0, zIndex:100, background:"#fff", borderRadius:13, padding:9, boxShadow:"0 8px 28px rgba(0,0,0,0.16)", display:"flex", flexWrap:"wrap", gap:5, width:210 }}>
                   {VIBES.map(v=>(
-                    <button key={v} onClick={()=>{setVibe(v);setVibes(false);}} style={{ background:vibe===v?"#1A1A1A":"#F2EDE8", border:"none", borderRadius:20, padding:"4px 10px", cursor:"pointer", fontFamily:F, fontSize:11.5, color:vibe===v?"#fff":"#555" }}>{v}</button>
+                    <button key={v} onClick={()=>{setVibe(v);setVibes(false); updateProfile({status:v});}} style={{ background:vibe===v?"#1A1A1A":"#F2EDE8", border:"none", borderRadius:20, padding:"4px 10px", cursor:"pointer", fontFamily:F, fontSize:11.5, color:vibe===v?"#fff":"#555" }}>{v}</button>
                   ))}
                 </div>
               )}
@@ -508,7 +594,7 @@ function ProfileScreen({ tasks, onBack }) {
         <div style={{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:9, marginBottom:16 }}>
           {[
             { label:"Completed",     value:totalDone,  bg:"#EAF3FF", col:"#1A6FBF" },
-            { label:"Streak",        value:"7 days",   bg:"#FFF3E0", col:"#B05A00" },
+            { label:"Streak",        value:`${profile?.streak || 0} days`, bg:"#FFF3E0", col:"#B05A00" },
             { label:"Urgent cleared",value:urgentDone, bg:"#FDF2F0", col:"#A02010" },
             { label:"Total tasks",   value:totalAll,   bg:"#F4F0FF", col:"#3D2A8A" },
           ].map((s,i)=>(
@@ -527,10 +613,17 @@ function ProfileScreen({ tasks, onBack }) {
           <div style={{ display:"flex", alignItems:"flex-end", gap:6, height:70, position:"relative", zIndex:1 }}>
             {weekData.map((d,i)=>{
               const isToday = i===6;
+              const h = (val) => Math.max(0, (val/maxVal)*56);
               return (
                 <div key={i} style={{ flex:1, display:"flex", flexDirection:"column", alignItems:"center", gap:4 }}>
-                  {isToday && <div style={{ fontFamily:F, fontSize:10, fontWeight:700, color:barColors[i] }}>{d.val}</div>}
-                  <div style={{ width:"100%", borderRadius:5, height:`${Math.max(4,(d.val/maxVal)*56)}px`, background:isToday?barColors[i]:`${barColors[i]}50`, transition:"height 0.5s ease" }}/>
+                  {isToday && <div style={{ fontFamily:F, fontSize:10, fontWeight:700, color:"#1A1A1A" }}>{d.total}</div>}
+                  <div style={{ width:"100%", height:56, position:"relative", display:"flex", flexDirection:"column", justifyContent:"flex-end" }}>
+                    {d.total === 0 && <div style={{ width:"100%", height:4, background:"#EBE6E0", borderRadius:2 }} />}
+                    {['eliminate','delegate','schedule','do'].map(qId => {
+                      if (d[qId] === 0) return null;
+                      return <div key={qId} style={{ width:"100%", height: h(d[qId]), background: Q[qId]?.color || "#ccc", borderBottom:"1px solid #fff", borderRadius:2, opacity:isToday?1:0.7 }} />
+                    })}
+                  </div>
                   <span style={{ fontFamily:F, fontSize:9.5, color:isToday?"#1A1A1A":"#CCC", fontWeight:isToday?700:400 }}>{d.day}</span>
                 </div>
               );
@@ -541,7 +634,8 @@ function ProfileScreen({ tasks, onBack }) {
         {/* Badges */}
         <div style={{ fontFamily:F, fontSize:14.5, fontWeight:700, color:"#1A1A1A", marginBottom:11 }}>Badges</div>
         <div style={{ display:"flex", flexDirection:"column", gap:8 }}>
-          {BADGES.map((b,i)=>(
+          {(!earnedBadges || earnedBadges.length === 0) && <div style={{ fontFamily:F, fontSize:13, fontStyle:"italic", color:"#888" }}>Complete more tasks to earn badges!</div>}
+          {earnedBadges?.map((b,i)=>(
             <div key={i} style={{ background:"#fff", borderRadius:14, padding:"12px 14px", display:"flex", alignItems:"center", gap:12, boxShadow:"0 1px 5px rgba(0,0,0,0.04)", position:"relative", overflow:"hidden" }}>
               <Grain opacity={0.02}/>
               <div style={{ width:40, height:40, borderRadius:12, background:"#F2EDE8", display:"flex", alignItems:"center", justifyContent:"center", fontFamily:F, fontSize:13, fontWeight:700, fontStyle:"italic", color:"#C8A870", flexShrink:0 }}>{b.abbr}</div>
@@ -578,7 +672,12 @@ function BottomNav({ screen, onNavigate }) {
 // ─── App ──────────────────────────────────────────────────────────────────────
 
 export default function EisenDoApp() {
-  const [tasks,    setTasks]   = useState(SAMPLE_TASKS);
+  const { user, profile, loading: authLoading } = useAuth();
+  const { tasks, loading, addTask, toggleTask, deleteTask } = useTasks();
+  const { earnedBadges, checkAndAwardBadges } = useBadges(tasks);
+  
+  useEffect(() => { checkAndAwardBadges(); }, [tasks]);
+
   const [screen,   setScreen]  = useState("home");
   const [folder,   setFolder]  = useState(null);
   const [modal,    setModal]   = useState(false);
@@ -587,12 +686,38 @@ export default function EisenDoApp() {
   const openFolder = q => { setFolder(q); setScreen("folder"); };
   const openAdd    = q => { setModalQ(q); setModal(true); };
 
-  const handleAdd    = (task, q) => setTasks(p => ({ ...p, [q]: [...p[q], task] }));
-  const handleToggle = (q, id)   => setTasks(p => ({ ...p, [q]: p[q].map(t => t.id===id ? {...t,done:!t.done} : t) }));
-  const handleDelete = (q, id)   => setTasks(p => ({ ...p, [q]: p[q].filter(t => t.id!==id) }));
+  const handleAdd    = (task, q) => addTask(task.title, q, task.due);
+  const handleToggle = (q, id)   => {
+    const current = tasks[q].find(t => t.id === id)?.done;
+    toggleTask(q, id, current);
+  };
+  const handleDelete = (q, id)   => deleteTask(q, id);
 
-  const statusBg   = screen==="folder" ? Q[folder||"do"].color : screen==="profile" ? "#1A1A1A" : "#F2EDE8";
-  const statusText = screen==="home" ? "#1A1A1A" : "#fff";
+  const statusBg   = (!user || screen==="home") ? "#F2EDE8" : screen==="folder" ? Q[folder||"do"].color : "#1A1A1A";
+  const statusText = (!user || screen==="home") ? "#1A1A1A" : "#fff";
+
+  if (loading || authLoading) {
+    return (
+      <>
+      <style>{`
+        @import url('https://fonts.googleapis.com/css2?family=Lora:ital,wght@0,400;0,500;0,600;0,700;1,400;1,500;1,600&display=swap');
+        *{box-sizing:border-box;margin:0;padding:0;}
+        body{background:#C0B4A8;}
+        ::-webkit-scrollbar{width:0;}
+        @keyframes shimmer{0%{transform:translateX(-100%)}100%{transform:translateX(100%)}}
+      `}</style>
+      <div style={{ minHeight:"100vh", display:"flex", alignItems:"center", justifyContent:"center", background:"radial-gradient(ellipse at 35% 25%, #D8CEC4 0%, #B0A498 100%)", padding:20 }}>
+        <div style={{ width:380, height:755, borderRadius:50, background:"#F2EDE8", boxShadow:"0 36px 90px rgba(0,0,0,0.36), 0 0 0 1.5px #A09080, inset 0 0 0 9px #1A1A1A", display:"flex", flexDirection:"column", padding:"60px 20px 20px" }}>
+          <SkeletonLoader style={{ height:40, width:140, marginBottom:20 }} />
+          <SkeletonLoader style={{ height:80, width:"100%", borderRadius:16, marginBottom:20 }} />
+          <div style={{ flex:1, display:"flex", flexDirection:"column", gap:16, marginTop:20 }}>
+            {[1,2,3,4].map(i=><SkeletonLoader key={i} style={{ height:120, width:"100%", borderRadius:20 }} />)}
+          </div>
+        </div>
+      </div>
+      </>
+    );
+  }
 
   return (
     <>
@@ -603,6 +728,7 @@ export default function EisenDoApp() {
         ::-webkit-scrollbar{width:0;}
         @keyframes fadeInUp{from{opacity:0;transform:translateY(16px);}to{opacity:1;transform:translateY(0);}}
         @keyframes slideUp{from{transform:translateY(100%);opacity:0;}to{transform:translateY(0);opacity:1;}}
+        @keyframes shimmer{0%{transform:translateX(-100%)}100%{transform:translateX(100%)}}
         button{-webkit-tap-highlight-color:transparent;}
       `}</style>
 
@@ -619,10 +745,18 @@ export default function EisenDoApp() {
 
           {/* Content */}
           <div style={{ flex:1, position:"relative", overflow:"hidden" }}>
-            {screen==="home"    && <HomeScreen   tasks={tasks} onOpenFolder={openFolder} onAddTask={openAdd} onGoProfile={()=>setScreen("profile")}/>}
-            {screen==="folder"  && folder && <FolderScreen quadrant={folder} tasks={tasks[folder]} onToggle={id=>handleToggle(folder,id)} onDelete={id=>handleDelete(folder,id)} onAddTask={openAdd} onBack={()=>setScreen("home")}/>}
-            {screen==="profile" && <ProfileScreen tasks={tasks} onBack={()=>setScreen("home")}/>}
-            {screen!=="folder"  && <BottomNav screen={screen} onNavigate={s=>setScreen(s)}/>}
+            <ErrorBoundary>
+              {!user ? <LoginScreen /> :
+               !profile?.username ? <OnboardingScreen /> :
+               <>
+                 {screen==="home"    && <HomeScreen   tasks={tasks} onOpenFolder={openFolder} onAddTask={openAdd} onGoProfile={()=>setScreen("profile")}/>}
+                 {screen==="folder"  && folder && <FolderScreen quadrant={folder} tasks={tasks[folder]} onToggle={id=>handleToggle(folder,id)} onDelete={id=>handleDelete(folder,id)} onAddTask={openAdd} onBack={()=>setScreen("home")}/>}
+                 {screen==="profile" && <ProfileScreen tasks={tasks} earnedBadges={earnedBadges} onBack={()=>setScreen("home")} onSettings={()=>setScreen("settings")}/>}
+                 {screen==="settings"&& <SettingsScreen onBack={()=>setScreen("profile")}/>}
+                 {screen!=="folder"  && screen!=="settings" && <BottomNav screen={screen} onNavigate={s=>setScreen(s)}/>}
+               </>
+              }
+            </ErrorBoundary>
           </div>
         </div>
       </div>
